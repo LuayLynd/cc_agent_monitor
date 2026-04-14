@@ -9,8 +9,11 @@ monitor_app.py — Agent Monitor 浮动窗口
     pip install pyobjc-framework-Cocoa  # 可选，macOS 多桌面支持
 """
 
+from __future__ import annotations
+
 import json
 import re
+import sqlite3
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -34,6 +37,16 @@ _DEFAULT_PRICE_PER_M = {
     "output":        15.00,
 }
 
+# Codex cost ranges use official per-class token pricing when rollout usage
+# contains input / cached input / output breakdowns.
+_DEFAULT_CODEX_PRICE_PER_M = {
+    "gpt-5.4": {
+        "input": 2.50,
+        "cached_input": 0.25,
+        "output": 15.00,
+    },
+}
+
 def _load_pricing() -> dict:
     config_path = Path(__file__).parent / "pricing.json"
     try:
@@ -48,7 +61,30 @@ def _load_pricing() -> dict:
     except Exception:
         return dict(_DEFAULT_PRICE_PER_M)
 
+
+def _load_codex_pricing() -> dict[str, dict[str, float]]:
+    config_path = Path(__file__).parent / "pricing.json"
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        rates = data.get("codex_per_million_tokens", {})
+        merged = {model: dict(values) for model, values in _DEFAULT_CODEX_PRICE_PER_M.items()}
+        for model, defaults in _DEFAULT_CODEX_PRICE_PER_M.items():
+            configured = rates.get(model, {})
+            if not isinstance(configured, dict):
+                continue
+            merged[model] = {
+                "input": float(configured.get("input", defaults["input"])),
+                "cached_input": float(configured.get("cached_input", defaults["cached_input"])),
+                "output": float(configured.get("output", defaults["output"])),
+            }
+        return merged
+    except Exception:
+        return {model: dict(values) for model, values in _DEFAULT_CODEX_PRICE_PER_M.items()}
+
 _PRICE = _load_pricing()
+_CODEX_PRICE = _load_codex_pricing()
+
+_CODEX_ROLLOUT_USAGE_CACHE: dict[str, tuple[int, int, dict | None]] = {}
 
 from PyQt6.QtCore import Qt, QTimer, QPoint, QRectF
 from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath
@@ -63,6 +99,8 @@ from PyQt6.QtWidgets import (
 
 STATUS_FILE = Path.home() / ".claude" / "agent-status.json"
 POSITION_FILE = Path.home() / ".claude" / "monitor-position.json"
+CODEX_STATE_DB = Path.home() / ".codex" / "state_5.sqlite"
+CODEX_LOG_DB = Path.home() / ".codex" / "logs_2.sqlite"
 
 # ── 样式常量 ──────────────────────────────────────────────
 BG_COLOR        = QColor(18, 18, 24, 250)      # 近乎不透明的深蓝黑
@@ -98,6 +136,12 @@ MAX_HISTORY = 5
 REFRESH_INTERVAL_MS       = 15_000   # 活跃任务刷新（15秒）
 DAILY_REFRESH_INTERVAL_MS = 300_000  # 今日统计刷新（5分钟）
 WINDOW_WIDTH = 430
+CODEX_ACTIVE_MAIN_LOOKBACK_SECONDS = 40
+CODEX_ACTIVE_AUTOMATION_LOOKBACK_SECONDS = 60
+CODEX_ACTIVE_MAIN_LIMIT = 2
+CODEX_ACTIVE_AUTOMATION_LIMIT = 1
+CODEX_HISTORY_LOOKBACK_SECONDS = 6 * 60 * 60
+CODEX_THREAD_SCAN_LIMIT = 40
 
 
 # ── 工具函数 ──────────────────────────────────────────────
@@ -164,6 +208,32 @@ def format_cost(cost: float) -> str:
     return f"${cost:.2f}"
 
 
+def _format_compact_dollars(cost: float) -> str:
+    if cost < 0.01:
+        return "<0.01"
+    if cost < 10:
+        return f"{cost:.1f}".rstrip("0").rstrip(".")
+    if cost < 100:
+        return f"{cost:.0f}"
+    return f"{cost:.0f}"
+
+
+def format_cost_range(low: float | None, high: float | None) -> str:
+    if low is None and high is None:
+        return ""
+    if low is None:
+        low = high
+    if high is None:
+        high = low
+    if low is None or high is None:
+        return ""
+    low = max(0.0, low)
+    high = max(low, high)
+    if abs(high - low) < 0.05:
+        return f"~${_format_compact_dollars(high)}"
+    return f"~${_format_compact_dollars(low)}-{_format_compact_dollars(high)}"
+
+
 def _window_sort_key(name: str) -> tuple[int, int]:
     """
     将 'w1 t3' 之类的标签解析为 (window, tab) 用于排序。
@@ -175,8 +245,43 @@ def _window_sort_key(name: str) -> tuple[int, int]:
     return (999, 999)
 
 
-def load_state() -> tuple[list[dict], list[dict]]:
-    """读取状态文件，返回 (active_list, history_list)。"""
+def _iso_from_unix_seconds(ts: int | None) -> str:
+    if not ts:
+        return ""
+    try:
+        return datetime.fromtimestamp(ts).isoformat(timespec="seconds")
+    except Exception:
+        return ""
+
+
+def _agent_sort_ts(agent: dict) -> int:
+    raw = agent.get("sort_ts")
+    if isinstance(raw, (int, float)):
+        return int(raw)
+
+    for key in ("ended_at", "updated_at", "started_at"):
+        value = agent.get(key)
+        if not value:
+            continue
+        try:
+            return int(datetime.fromisoformat(value).timestamp())
+        except Exception:
+            continue
+    return 0
+
+
+def _active_row_sort_key(agent: dict) -> tuple:
+    status_rank = 0 if agent.get("status") == "running" else 1
+    win = _window_sort_key(agent.get("name", "")) if agent.get("source") == "claude" else (999, 999)
+    return (status_rank, -_agent_sort_ts(agent), win[0], win[1], agent.get("name", ""))
+
+
+def _history_row_sort_key(agent: dict) -> tuple:
+    return (-_agent_sort_ts(agent), agent.get("name", ""))
+
+
+def load_claude_state() -> tuple[list[dict], list[dict]]:
+    """读取 Claude 状态文件，返回 (active_list, history_list)。"""
     if not STATUS_FILE.exists():
         return [], []
     try:
@@ -184,12 +289,490 @@ def load_state() -> tuple[list[dict], list[dict]]:
         # 兼容旧格式
         if "agents" in data and "active" not in data:
             active = data["agents"][:MAX_ACTIVE]
+            for agent in active:
+                _decorate_claude_agent(agent)
             return active, []
         active  = data.get("active",  [])[:MAX_ACTIVE]
         history = data.get("history", [])[:MAX_HISTORY]
+        for agent in active:
+            _decorate_claude_agent(agent)
+        for agent in history:
+            _decorate_claude_agent(agent)
         return active, history
     except Exception:
         return [], []
+
+
+def _open_readonly_sqlite(db_path: Path) -> sqlite3.Connection | None:
+    if not db_path.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.2)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except Exception:
+        return None
+
+
+def _clean_codex_title(title: str) -> list[str]:
+    if not title:
+        return []
+    lines = []
+    for line in title.replace("\r", "").splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    return lines
+
+
+def _normalize_codex_repo_name(text: str) -> str:
+    patterns = (
+        r"github\.com[:/][^/\s]+/([^/\s]+?)(?:\.git)?(?:\b|$)",
+        r"git@[^:\s]+:[^/\s]+/([^/\s]+?)(?:\.git)?(?:\b|$)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def _normalize_codex_project_name(cwd: str) -> str:
+    if not cwd:
+        return ""
+    name = Path(cwd).name.strip()
+    if name.lower() in {"", "new project", "project", "workspace", "worktrees"}:
+        return ""
+    return name
+
+
+def _is_codex_automation_title(title: str) -> bool:
+    lines = _clean_codex_title(title)
+    return bool(lines and lines[0].startswith("Automation:"))
+
+
+def _compact_codex_text(text: str) -> str:
+    compact = text.strip()
+    replacements = (
+        (r"^(请|帮我|麻烦|想让你|需要你|先)\s*", ""),
+        (r"^查询调用相关skill[，,]?", ""),
+        (r"^(用|使用)\s*[^，。,]{0,60}?skill(?:\s*和\s*[^，。,]{0,40}?skill)?", ""),
+        (r"^(用|使用)\s*[A-Za-z0-9._ -]{1,40}\s+和\s+[A-Za-z0-9._ -]{1,40}\s+", ""),
+        (r"^(告诉我|看一下|看看|帮我看|帮我做成|帮我做|让我)", ""),
+        (r"这个仓库", ""),
+        (r"这个项目", ""),
+        (r"这个网站", "网站"),
+        (r"这个页面", "页面"),
+        (r"按照操作指南", ""),
+        (r"阅读和了解相关功能", "熟悉功能"),
+        (r"并尝试执行", "并试跑"),
+        (r"检查并优化", "优化"),
+        (r"\s+", " "),
+    )
+    for pattern, replacement in replacements:
+        compact = re.sub(pattern, replacement, compact, flags=re.IGNORECASE).strip(" ，。,.")
+    return compact
+
+
+def _truncate_codex_label(text: str, limit: int) -> str:
+    compact = re.sub(r"\s+", " ", text).strip(" ，。,.:-")
+    if len(compact) <= limit:
+        return compact
+    return compact[:limit].rstrip(" ，。,.:-")
+
+
+def _extract_codex_plugin_name(text: str) -> str:
+    match = re.search(r"/plugin install\s+([^\s@/]+)", text, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return ""
+
+
+def _extract_codex_action(text: str, repo_name: str, plugin_name: str) -> str:
+    lowered = text.lower()
+    if plugin_name:
+        return "安装"
+
+    has_clone = "克隆" in text or "clone" in lowered or bool(repo_name and ".git" in lowered)
+    has_run = any(token in text for token in ("执行", "运行", "启动", "试跑")) or "run" in lowered
+    has_install = "安装" in text or "依赖" in text or "setup" in lowered
+    if has_clone and (has_run or has_install):
+        return "试跑"
+    if has_clone:
+        return "克隆"
+    if any(token in text for token in ("预览", "部署", "vercel", "alysonlab")):
+        return "检查"
+    if any(token in text for token in ("优化", "改进", "提升")):
+        return "优化"
+    if any(token in text for token in ("修复", "排查", "debug", "fix")):
+        return "修复"
+    if any(token in text for token in ("方案", "规划", "计划", "strategy")):
+        return "规划"
+    if any(token in text for token in ("评审", "review", "审查", "检查")):
+        return "检查"
+    if any(token in text for token in ("分析", "研究", "热点", "trend", "调研")):
+        return "分析"
+    if any(token in text for token in ("实现", "开发", "新增", "添加", "build")):
+        return "实现"
+    if any(token in text for token in ("安装", "配置", "部署")):
+        return "安装"
+    return ""
+
+
+def _extract_codex_object(text: str, cwd: str, repo_name: str, plugin_name: str) -> str:
+    if plugin_name:
+        return plugin_name
+    if repo_name:
+        return repo_name
+
+    object_patterns = (
+        (r"(网站前端|前端页面|网站)", "网站前端"),
+        (r"(页面预览|预览|vercel|alysonlab|部署)", "页面预览"),
+        (r"(近期热点|最近的热点|热点)", "近期热点"),
+        (r"(增长计划|广告产品建设方案|keeta)", "Keeta 增长方案"),
+        (r"(职业生涯|职业规划|未来10年|行业)", "职业方向"),
+        (r"(监控|monitor)", "监控"),
+    )
+    for pattern, label in object_patterns:
+        if re.search(pattern, text, re.IGNORECASE):
+            return label
+
+    project_name = _normalize_codex_project_name(cwd)
+    if project_name:
+        return project_name
+
+    compact = _compact_codex_text(text)
+    compact = re.sub(r"[，。,.].*$", "", compact).strip()
+    return _truncate_codex_label(compact, 10)
+
+
+def _join_codex_summary(action: str, obj: str) -> str:
+    if not obj:
+        return action
+    if not action:
+        return obj
+    if re.match(r"[A-Za-z0-9]", obj):
+        return f"{obj} {action}"
+    return f"{obj}{action}"
+
+
+def _summarize_codex_main_thread(title: str, cwd: str) -> tuple[str, str]:
+    compact = _compact_codex_text(title)
+    repo_name = _normalize_codex_repo_name(compact)
+    plugin_name = _extract_codex_plugin_name(compact)
+    action = _extract_codex_action(compact, repo_name, plugin_name)
+    obj = _extract_codex_object(compact, cwd, repo_name, plugin_name)
+
+    summary = _join_codex_summary(action, obj) or compact or "任务"
+
+    detail = compact
+    if repo_name:
+        detail = re.sub(
+            r"(git@[^:\s]+:[^/\s]+/[^/\s]+(?:\.git)?|https?://github\.com/[^/\s]+/[^/\s]+(?:\.git)?)",
+            repo_name,
+            detail,
+            flags=re.IGNORECASE,
+        )
+        detail = detail.replace(f"{repo_name}这个仓库", repo_name)
+    detail = _truncate_codex_label(detail, 28) or _normalize_codex_project_name(cwd) or "任务"
+    return _truncate_codex_label(summary, 20), detail
+
+
+def _extract_claude_plain_text(content) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") != "text":
+                continue
+            text = str(item.get("text", "")).strip()
+            if text:
+                parts.append(text)
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _extract_latest_claude_user_text(transcript_path: str) -> str:
+    path = Path(transcript_path)
+    if not path.exists():
+        return ""
+    latest = ""
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+            except Exception:
+                continue
+            if data.get("type") != "user":
+                continue
+            message = data.get("message", {})
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            text = _extract_claude_plain_text(message.get("content"))
+            if text:
+                latest = text
+        return latest
+    except Exception:
+        return ""
+
+
+def _decorate_claude_agent(agent: dict):
+    agent.setdefault("source", "claude")
+    transcript_path = agent.get("transcript_path", "")
+    if not transcript_path:
+        return
+    latest_user_text = _extract_latest_claude_user_text(transcript_path)
+    if not latest_user_text:
+        return
+    summary, detail = _summarize_codex_main_thread(latest_user_text, agent.get("project_dir", ""))
+    if summary:
+        agent["display_name"] = f"A {summary}"
+    if detail and not agent.get("detail"):
+        agent["detail"] = detail
+
+
+def _read_codex_rollout_usage(rollout_path: str) -> dict | None:
+    path = Path(rollout_path)
+    if not rollout_path or not path.exists():
+        return None
+    try:
+        stat = path.stat()
+    except Exception:
+        return None
+
+    cached = _CODEX_ROLLOUT_USAGE_CACHE.get(rollout_path)
+    if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
+
+    latest_usage = None
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+            except Exception:
+                continue
+            if data.get("type") != "event_msg":
+                continue
+            payload = data.get("payload", {})
+            if not isinstance(payload, dict) or payload.get("type") != "token_count":
+                continue
+            info = payload.get("info", {})
+            if not isinstance(info, dict):
+                continue
+            usage = info.get("total_token_usage", {})
+            if not isinstance(usage, dict):
+                continue
+            latest_usage = {
+                "input_tokens": int(usage.get("input_tokens", 0) or 0),
+                "cached_input_tokens": int(usage.get("cached_input_tokens", 0) or 0),
+                "output_tokens": int(usage.get("output_tokens", 0) or 0),
+                "reasoning_output_tokens": int(usage.get("reasoning_output_tokens", 0) or 0),
+                "total_tokens": int(usage.get("total_tokens", 0) or 0),
+            }
+    except Exception:
+        latest_usage = None
+
+    _CODEX_ROLLOUT_USAGE_CACHE[rollout_path] = (stat.st_mtime_ns, stat.st_size, latest_usage)
+    return latest_usage
+
+
+def _estimate_codex_cost_range(usage: dict | None, model: str) -> tuple[float | None, float | None]:
+    if not usage:
+        return None, None
+    total_tokens = int(usage.get("total_tokens", 0) or 0)
+    if total_tokens <= 0:
+        return None, None
+
+    rates = _CODEX_PRICE.get(model)
+    if rates is None:
+        for known_model, known_rates in _CODEX_PRICE.items():
+            if model.startswith(known_model):
+                rates = known_rates
+                break
+    if rates is None:
+        return None, None
+
+    input_tokens = int(usage.get("input_tokens", 0) or 0)
+    cached_input_tokens = int(usage.get("cached_input_tokens", 0) or 0)
+    output_tokens = int(usage.get("output_tokens", 0) or 0)
+    reasoning_output_tokens = int(usage.get("reasoning_output_tokens", 0) or 0)
+
+    uncached_input_tokens = max(0, input_tokens - cached_input_tokens)
+    base_cost = (
+        uncached_input_tokens * rates["input"]
+        + cached_input_tokens * rates["cached_input"]
+        + output_tokens * rates["output"]
+    ) / 1_000_000
+
+    # `reasoning_output_tokens` appears as a subfield of `output_tokens` in the
+    # rollout usage events. We treat it as the only remaining uncertainty and
+    # add it back only for the upper bound.
+    upper_cost = base_cost + (max(0, min(reasoning_output_tokens, output_tokens)) * rates["output"] / 1_000_000)
+    return base_cost, upper_cost
+
+
+def _estimate_codex_fallback_cost(tokens_used: int, model: str) -> float | None:
+    if tokens_used <= 0:
+        return None
+    rates = _CODEX_PRICE.get(model)
+    if rates is None:
+        for known_model, known_rates in _CODEX_PRICE.items():
+            if model.startswith(known_model):
+                rates = known_rates
+                break
+    if rates is None:
+        return None
+    return tokens_used * rates["input"] / 1_000_000
+
+
+def _build_codex_agent(row: sqlite3.Row, status: str, sort_ts: int, ended_ts: int | None) -> dict:
+    title = row["title"] or ""
+    cwd = row["cwd"] or ""
+    lines = _clean_codex_title(title)
+    first = lines[0] if lines else "Codex"
+    project_name = _normalize_codex_project_name(cwd) or "Codex"
+    model = row["model"] or ""
+    rollout_path = row["rollout_path"] or ""
+    usage = _read_codex_rollout_usage(rollout_path)
+    token_count = int((usage or {}).get("total_tokens", 0) or row["tokens_used"] or 0)
+    token_cost_low, token_cost_high = _estimate_codex_cost_range(usage, model)
+    if token_cost_low is None and token_cost_high is None:
+        fallback_cost = _estimate_codex_fallback_cost(token_count, model)
+        token_cost_low = fallback_cost
+        token_cost_high = fallback_cost
+
+    if first.startswith("Automation:"):
+        base = first.split(":", 1)[1].strip() or "Automation"
+        automation_meta = next((line for line in lines[1:] if line.startswith("Automation ID:")), "")
+        name = f"X {_truncate_codex_label(base, 20)}"
+        detail = automation_meta or project_name
+    else:
+        summary, detail = _summarize_codex_main_thread(first, cwd)
+        name = f"X {summary}"
+
+    return {
+        "id": row["id"],
+        "name": name,
+        "display_name": name,
+        "status": status,
+        "detail": detail,
+        "started_at": _iso_from_unix_seconds(row["created_at"]),
+        "ended_at": _iso_from_unix_seconds(ended_ts) if ended_ts else None,
+        "updated_at": _iso_from_unix_seconds(sort_ts or row["updated_at"]),
+        "transcript_path": "",
+        "project_dir": cwd,
+        "source": "codex",
+        "sort_ts": sort_ts or row["updated_at"],
+        "token_count": token_count,
+        "token_cost_low": token_cost_low,
+        "token_cost_high": token_cost_high,
+        "cost_approx": True,
+    }
+
+
+def load_codex_state() -> tuple[list[dict], list[dict]]:
+    state_conn = _open_readonly_sqlite(CODEX_STATE_DB)
+    logs_conn = _open_readonly_sqlite(CODEX_LOG_DB)
+    if state_conn is None or logs_conn is None:
+        if state_conn:
+            state_conn.close()
+        if logs_conn:
+            logs_conn.close()
+        return [], []
+
+    try:
+        now = int(datetime.now().timestamp())
+        active_scan_lookback = max(
+            CODEX_ACTIVE_MAIN_LOOKBACK_SECONDS,
+            CODEX_ACTIVE_AUTOMATION_LOOKBACK_SECONDS,
+        )
+        thread_rows = state_conn.execute(
+            """
+            SELECT id, title, cwd, created_at, updated_at, archived, tokens_used, model, rollout_path
+            FROM threads
+            WHERE archived = 0
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (CODEX_THREAD_SCAN_LIMIT,),
+        ).fetchall()
+
+        active_rows = logs_conn.execute(
+            """
+            SELECT thread_id, MAX(ts) AS last_ts
+            FROM logs
+            WHERE thread_id IS NOT NULL
+              AND ts >= ?
+            GROUP BY thread_id
+            ORDER BY last_ts DESC
+            LIMIT ?
+            """,
+            (now - active_scan_lookback, CODEX_THREAD_SCAN_LIMIT),
+        ).fetchall()
+    except Exception:
+        state_conn.close()
+        logs_conn.close()
+        return [], []
+    finally:
+        state_conn.close()
+        logs_conn.close()
+
+    thread_map = {row["id"]: row for row in thread_rows}
+    main_candidates: list[dict] = []
+    automation_candidates: list[dict] = []
+    history: list[dict] = []
+    active_ids: set[str] = set()
+
+    for row in active_rows:
+        thread = thread_map.get(row["thread_id"])
+        if thread is None:
+            continue
+        last_ts = int(row["last_ts"])
+        is_automation = _is_codex_automation_title(thread["title"] or "")
+        if is_automation:
+            if last_ts < now - CODEX_ACTIVE_AUTOMATION_LOOKBACK_SECONDS:
+                continue
+            automation_candidates.append(_build_codex_agent(thread, "running", last_ts, None))
+            continue
+        if last_ts < now - CODEX_ACTIVE_MAIN_LOOKBACK_SECONDS:
+            continue
+        main_candidates.append(_build_codex_agent(thread, "running", last_ts, None))
+
+    main_candidates.sort(key=_history_row_sort_key)
+    automation_candidates.sort(key=_history_row_sort_key)
+
+    active = (
+        main_candidates[:CODEX_ACTIVE_MAIN_LIMIT]
+        + automation_candidates[:CODEX_ACTIVE_AUTOMATION_LIMIT]
+    )
+    active_ids = {agent["id"] for agent in active}
+
+    history_cutoff = now - CODEX_HISTORY_LOOKBACK_SECONDS
+    for row in thread_rows:
+        if row["id"] in active_ids:
+            continue
+        if int(row["updated_at"]) < history_cutoff:
+            continue
+        history.append(_build_codex_agent(row, "done", int(row["updated_at"]), int(row["updated_at"])))
+
+    return active[:MAX_ACTIVE], history[:MAX_HISTORY]
+
+
+def load_state() -> tuple[list[dict], list[dict]]:
+    """读取 Claude 与 Codex 状态，返回混排后的 (active_list, history_list)。"""
+    claude_active, claude_history = load_claude_state()
+    codex_active, codex_history = load_codex_state()
+
+    active = claude_active + codex_active
+    history = claude_history + codex_history
+    return active, history
 
 
 def parse_today_usage() -> tuple[int, float]:
@@ -559,12 +1142,17 @@ class AgentRow(QWidget):
         self.icon_label.setText(icon)
         self.icon_label.setStyleSheet(f"color: {color};")
 
+        display_name = agent.get("display_name") or agent.get("name", "")
         if self.mode == "active":
-            name = agent.get("name", "")[:12]
+            max_chars = 20 if agent.get("display_name") or agent.get("source") == "codex" else 12
+            name = display_name[:max_chars]
         else:
-            project_dir = agent.get("project_dir", "")
-            name = Path(project_dir).name if project_dir else agent.get("name", "")
-            name = name[:20]
+            if agent.get("display_name"):
+                name = display_name[:20]
+            else:
+                project_dir = agent.get("project_dir", "")
+                name = Path(project_dir).name if project_dir else agent.get("name", "")
+                name = name[:20]
 
         self.name_label.setText(name or "—")
         self.name_label.setStyleSheet(f"color: {NAME_COLOR};")
@@ -584,10 +1172,20 @@ class AgentRow(QWidget):
         self.time_label.setStyleSheet(f"color: {TIME_COLOR};")
 
         transcript_path = agent.get("transcript_path", "")
+        token_count = int(agent.get("token_count") or 0)
+        token_cost_low = agent.get("token_cost_low")
+        token_cost_high = agent.get("token_cost_high")
+        cost_approx = bool(agent.get("cost_approx"))
         if transcript_path and status != "waiting":
             total_tokens, cost = parse_token_usage(transcript_path)
             tok_str  = format_tokens(total_tokens)
             cost_str = format_cost(cost)
+            self.token_label.setText(f"{tok_str} {cost_str}".strip())
+        elif token_count and status != "waiting":
+            tok_str = format_tokens(token_count)
+            cost_str = format_cost_range(token_cost_low, token_cost_high)
+            if cost_str and not cost_approx:
+                cost_str = cost_str.lstrip("~")
             self.token_label.setText(f"{tok_str} {cost_str}".strip())
         else:
             self.token_label.setText("—")
@@ -849,8 +1447,7 @@ class MonitorWindow(QWidget):
     def refresh(self):
         active, history = load_state()
 
-        # active 区：按窗口编号排序
-        active_sorted = sorted(active, key=lambda a: _window_sort_key(a.get("name", "")))
+        active_sorted = sorted(active, key=_active_row_sort_key)[:MAX_ACTIVE]
         self._rebuild_rows(self._active_layout, self._active_rows, active_sorted, "active")
 
         # 无活跃任务时隐藏 ACTIVE 标题和列头
@@ -858,11 +1455,11 @@ class MonitorWindow(QWidget):
         self._active_section.setVisible(has_active)
         self._header_row.setVisible(has_active)
 
-        # history 区
-        self._rebuild_rows(self._history_layout, self._history_rows, history, "history")
+        history_sorted = sorted(history, key=_history_row_sort_key)[:MAX_HISTORY]
+        self._rebuild_rows(self._history_layout, self._history_rows, history_sorted, "history")
 
         # 无历史时隐藏 HISTORY 区和分隔线
-        has_history = bool(history)
+        has_history = bool(history_sorted)
         self._history_divider.setVisible(has_history)
         self._history_section.setVisible(has_history)
 
